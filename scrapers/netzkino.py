@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
-# Scraper by mr-evil1
-# mod by Zusatzmetall
-# IT('s) Possible Team
-# 2026.09.21
+# Netzkino
+# IT('s) Possible 
+# 2026.11.29
 import json
 import re
 import urllib.parse
@@ -10,6 +9,11 @@ import urllib.request
 import urllib.error
 import os
 import time
+import gzip
+import hashlib
+import threading
+from datetime import date, timedelta
+from itertools import chain
 import xbmcvfs
 import xbmc
 import xbmcgui
@@ -118,6 +122,220 @@ def _cache_save(kind, key, value):
         os.replace(tmp, path)
     except Exception as e:
         log_error('Cache write error: %s' % e)
+
+
+_KAT_REPO     = 'Chrisophy/netzkino'
+_KAT_BRANCH   = 'daten'
+_KAT_DIR      = os.path.join(_CACHE_DIR, 'katalog')
+_KAT_PRUEF    = 6 * 3600
+_KAT_RETRY    = 600
+_KAT_NEU_TAGE = 30
+_KAT_NEU      = 'katalog-neu'
+_KAT          = {'zeit': 0.0, 'daten': None}
+_KAT_LOCK     = threading.Lock()
+
+
+def _kat_repo():
+    try:
+        wert = str(xbmcaddon.Addon().getSetting('netzkino.repo') or '').strip().strip('/')
+    except Exception:
+        wert = ''
+    return wert if re.match(r'^[\w.-]+/[\w.-]+$', wert) else _KAT_REPO
+
+
+def _kat_url(name):
+    return 'https://raw.githubusercontent.com/%s/%s/%s' % (_kat_repo(), _KAT_BRANCH, name)
+
+
+def _bytes_holen(url, timeout=20):
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': _UA})
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            if response.status != 200:
+                return None
+            return response.read()
+    except Exception as e:
+        xbmc.log('[Netzkino] Katalog nicht erreichbar: %s' % e, xbmc.LOGINFO)
+        return None
+
+
+def _datei_schreiben(path, raw):
+    tmp = path + '.tmp'
+    with open(tmp, 'wb') as fh:
+        fh.write(raw)
+    os.replace(tmp, path)
+
+
+def _kat_bauen(idx, filme, serien):
+    def ok(r):
+        return isinstance(r, dict) and r.get('u') and r.get('t')
+    return {'index': idx, 'filme': [r for r in filme if ok(r)], 'serien': [r for r in serien if ok(r)], 'cache': {}}
+
+
+def _kat_lesen(name):
+    with gzip.open(os.path.join(_KAT_DIR, name), 'rb') as fh:
+        return json.loads(fh.read().decode('utf-8'))
+
+
+def _kat_lokal():
+    try:
+        with open(os.path.join(_KAT_DIR, 'index.json'), 'r', encoding='utf-8') as fh:
+            idx = json.load(fh)
+        filme = _kat_lesen('filme.json.gz')
+        serien = _kat_lesen('serien.json.gz')
+        if isinstance(idx, dict) and isinstance(filme, list) and isinstance(serien, list):
+            return _kat_bauen(idx, filme, serien)
+    except Exception:
+        pass
+    return None
+
+
+def _kat_sha(idx, name):
+    info = idx.get(name) if isinstance(idx, dict) else None
+    return str(info.get('sha256') or '') if isinstance(info, dict) else ''
+
+
+def _kat_holen(idx):
+    teile = {}
+    for name in ('filme', 'serien'):
+        sha = _kat_sha(idx, name)
+        raw = _bytes_holen(_kat_url(name + '.json.gz'), 90) if sha else None
+        if not raw or hashlib.sha256(raw).hexdigest() != sha:
+            return None
+        teile[name] = raw
+    try:
+        filme = json.loads(gzip.decompress(teile['filme']).decode('utf-8'))
+        serien = json.loads(gzip.decompress(teile['serien']).decode('utf-8'))
+        if not isinstance(filme, list) or not isinstance(serien, list):
+            return None
+        os.makedirs(_KAT_DIR, exist_ok=True)
+        for name, raw in teile.items():
+            _datei_schreiben(os.path.join(_KAT_DIR, name + '.json.gz'), raw)
+        _datei_schreiben(os.path.join(_KAT_DIR, 'index.json'), json.dumps(idx, ensure_ascii=False).encode('utf-8'))
+        return _kat_bauen(idx, filme, serien)
+    except Exception as e:
+        log_error('Katalog speichern: %s' % e)
+        return None
+
+
+def _kat_laden():
+    with _KAT_LOCK:
+        jetzt = time.time()
+        if jetzt - _KAT['zeit'] < _KAT_PRUEF:
+            return _KAT['daten']
+        daten = _KAT['daten'] or _kat_lokal()
+        marke = os.path.join(_KAT_DIR, 'geprueft')
+        try:
+            frisch = daten is not None and jetzt - os.path.getmtime(marke) < _KAT_PRUEF
+        except OSError:
+            frisch = False
+        erfolg = frisch
+        if not frisch:
+            raw = _bytes_holen(_kat_url('index.json'), 12)
+            idx = None
+            if raw:
+                try:
+                    idx = json.loads(raw.decode('utf-8'))
+                except ValueError:
+                    idx = None
+            if isinstance(idx, dict) and idx.get('version') == 1:
+                aktuell = daten is not None and all(_kat_sha(idx, n) == _kat_sha(daten['index'], n) for n in ('filme', 'serien'))
+                if not aktuell:
+                    neu = _kat_holen(idx)
+                    if neu is not None:
+                        daten, aktuell = neu, True
+                if aktuell:
+                    erfolg = True
+                    try:
+                        os.makedirs(_KAT_DIR, exist_ok=True)
+                        open(marke, 'w').close()
+                        os.utime(marke, None)
+                    except OSError:
+                        pass
+        _KAT['daten'] = daten
+        _KAT['zeit'] = jetzt if erfolg else jetzt - _KAT_PRUEF + _KAT_RETRY
+        return daten
+
+
+def _kat_item(r):
+    serie = r.get('k') == 's'
+    poster = r.get('i') or _ICON
+    return {
+        'title': str(r.get('t') or ''),
+        'url': str(r.get('u') or ''),
+        'poster': poster,
+        'icon': poster,
+        'fanart': r.get('f') or '',
+        'mediatype': 'tvshow' if serie else 'movie',
+        'is_playable': not serie,
+        'next_func': 'showSeasons' if serie else 'get_hosters',
+        'plot': r.get('p') or '',
+        'year': str(r.get('y') or ''),
+        'genre': list(r.get('g') or []),
+        'duration': r.get('d') or 0,
+        'rating': r.get('r') or 0.0,
+        'director': list(r.get('dr') or []),
+        'katalog': True,
+    }
+
+
+def _kat_sortiert(records):
+    return sorted(records, key=lambda r: (str(r.get('t') or '').casefold(), str(r.get('u') or '')))
+
+
+def _kat_liste(slug):
+    d = _kat_laden()
+    if not d:
+        return None
+    if slug == 'alle-filme':
+        records = d['filme']
+    elif slug == 'serien':
+        records = d['serien']
+    elif slug == _KAT_NEU:
+        grenze = (date.today() - timedelta(days=_KAT_NEU_TAGE)).isoformat()
+        records = [r for r in chain(d['filme'], d['serien']) if str(r.get('e') or '') >= grenze and r.get('e')]
+        records.sort(key=lambda r: (str(r.get('e')), str(r.get('t') or '').casefold()), reverse=True)
+        return [_kat_item(r) for r in records] or None
+    else:
+        records = [r for r in chain(d['filme'], d['serien']) if slug in (r.get('c') or ())]
+    return [_kat_item(r) for r in _kat_sortiert(records)] or None
+
+
+def _kat_suche(query):
+    d = _kat_laden()
+    if not d:
+        return None
+    teile = [t for t in re.split(r'\W+', str(query or '').casefold()) if t]
+    if not teile:
+        return None
+    treffer = [r for r in chain(d['filme'], d['serien']) if all(t in str(r.get('t') or '').casefold() for t in teile)]
+    return [_kat_item(r) for r in _kat_sortiert(treffer)[:200]] or None
+
+
+def _norm(text):
+    return re.sub(r'\W+', ' ', str(text or '').casefold()).strip()
+
+
+def _kat_finden(title, year):
+    d = _kat_laden()
+    if not d:
+        return ''
+    index = d['cache'].get('norm')
+    if index is None:
+        index = {}
+        for r in d['filme']:
+            index.setdefault(_norm(r.get('t')), []).append(r)
+        d['cache']['norm'] = index
+    name = _norm(re.sub(r'\s*[\(\[\{].*', '', str(title or '')))
+    jahr = str(year or '').strip()
+    for r in index.get(name, []):
+        if not jahr or not r.get('y') or str(r.get('y')) == jahr:
+            return str(r.get('u') or '')
+    return ''
+
+
+def _null(wert):
+    return str(wert or 0).strip() in ('', '0')
 
 
 _MAIN_CATS = [
@@ -443,7 +661,7 @@ def _enrich_items(items):
         if not (item.get('is_playable') or item.get('mediatype') in ('movie', 'tvshow')):
             continue
 
-        if not item.get('plot'):
+        if not item.get('plot') and not item.get('katalog'):
             items_to_enrich.append(item)
 
     if not items_to_enrich:
@@ -554,6 +772,11 @@ def _gql_category_all(slug, use_cache=True):
     return best
 
 def showGenres(url='', params=None):
+    d = _kat_laden()
+    liste = d['index'].get('genres') if d else None
+    if isinstance(liste, list) and liste:
+        return [{'title': str(g['titel']), 'url': str(g['slug']), 'is_playable': False, 'next_func': 'showEntries', 'poster': _ICON, 'icon': _ICON}
+                for g in liste if isinstance(g, dict) and g.get('slug') and g.get('titel')]
     data = _gql('AllContent', _HASH_ALL, {'parentSlug': 'netzkino-genre', 'featuredSlug': 'keinefeatured'})
     if not isinstance(data, dict):
         return []
@@ -592,6 +815,10 @@ def _discover_slugs_parallel(initial_slugs, p_dialog, max_rounds=4):
 
 
 def _get_all_movies_cached():
+    d = _kat_laden()
+    if d and d['filme']:
+        return [_kat_item(r) for r in d['filme']]
+
     cache_path = os.path.join(
         _CACHE_DIR, 'temp', 'netzkino_all_movies_cache.json'
     )
@@ -797,7 +1024,7 @@ def clear_cache(url='', params=None):
     return True
 
 def load(url='', params=None):
-    return [
+    items = [
         {
             'title': 'Suche',
             'url': '',
@@ -853,6 +1080,26 @@ def load(url='', params=None):
             'icon': _ICON
         },
     ]
+    d = _kat_laden()
+    if d and d['filme']:
+        stand = str((d['index'] or {}).get('stand') or '')
+        try:
+            stand = date.fromisoformat(stand).strftime('%d.%m.%Y')
+        except ValueError:
+            stand = ''
+        items[1]['plot'] = 'Alphabetische Gesamtübersicht aller %d Filme%s. Der Katalog kommt fertig von GitHub und wird täglich erneuert, deshalb öffnet er sofort.' % (
+            len(d['filme']), ' (Stand %s)' % stand if stand else '')
+        if _kat_liste(_KAT_NEU):
+            items.insert(1, {
+                'title': 'Neu hinzugefügt',
+                'url': _KAT_NEU,
+                'plot': 'Filme und Serien, die in den letzten %d Tagen neu auf Netzkino erschienen sind.' % _KAT_NEU_TAGE,
+                'is_playable': False,
+                'next_func': 'showEntries',
+                'poster': _ICON,
+                'icon': _ICON
+            })
+    return items
 
 
 def _parse_url_offset(url):
@@ -873,9 +1120,11 @@ def showEntries(url='', params=None):
     base_url, offset = _parse_url_offset(url)
     slug = str(base_url).rstrip('/').rsplit('/', 1)[-1]
 
-    if slug == 'alle-filme':
+    all_items = _kat_liste(slug)
+
+    if all_items is None and slug == 'alle-filme':
         all_items = _get_all_movies_cached()
-    else:
+    elif all_items is None:
         sub_items = _next_data_category_items(base_url)
         if sub_items and any(not x.get('is_playable') and x.get('next_func') == 'showEntries' for x in sub_items):
             return sub_items
@@ -1034,6 +1283,13 @@ def _pmd_from_page(content_id):
     return pmd
 
 def get_hosters(title='', year='', season=0, episode=0, imdb='', tmdb='', url='', params=None):
+    if not url and _null(season) and _null(episode):
+        slug = _kat_finden(title, year)
+        if slug:
+            gefunden = get_hosters(url=slug)
+            if gefunden:
+                return gefunden
+
     if url:
         pmd = ''
         
@@ -1155,6 +1411,10 @@ def search(query='', params=None, url=''):
 
     if not query:
         return []
+
+    lokal = _kat_suche(query)
+    if lokal:
+        return lokal
 
     data = _gql('Search', _HASH_SEARCH, {'text': query})
     if not isinstance(data, dict):
