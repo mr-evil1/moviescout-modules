@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
+import json
 import re
 import time
 from urllib.parse import quote_plus, urlparse
 from resources.lib import multiquest, log
 
-SITE_ID       = 'megakino'
-SITE_NAME     = 'Megakino'
-SITE_DOMAIN   = 'megakino10.com'
-TYPE          = 'both'
-GLOBAL_SEARCH = True
+SITE_ID          = 'megakino'
+SITE_NAME        = 'Megakino'
+SITE_DOMAIN      = 'megakino10.com'
+TYPE             = 'both'
+GLOBAL_SEARCH    = True
 SCRAPER_TIMEOUT  = 25
 _UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36'
 
@@ -31,7 +32,9 @@ def _base():
             _BASE_URL = 'https://' + SITE_DOMAIN
     return _BASE_URL
 
-SITE_DOMAIN=_base().split("//")[1]
+
+SITE_DOMAIN = _base().split("//")[1]
+
 
 def _get(url, referer=None):
     headers = {
@@ -121,7 +124,8 @@ _SEASON_RX = re.compile(r'[\s\-\u2013:,]*(?:staffel|season)\s*0*(\d+)\s*$', re.I
 
 def _find_page_url(title, year, season=0):
     clean    = _cleantitle(title)
-    year_str = str(year or '')
+    short_clean = _cleantitle(re.split(r'\s*[\-\u2013:]\s*', title or '', 1)[0])
+    year_str = str(year or '').strip()
     html     = _get(_base() + '/index.php?do=search&subaction=search&story=%s' % quote_plus(title))
     entries  = re.findall(
         r'<a[^>]*class="poster grid-item[^>]*href="([^"]+)"[^>]*>.*?alt="([^"]+)"', html, re.S
@@ -132,17 +136,26 @@ def _find_page_url(title, year, season=0):
         name    = s_name.strip()
         sm      = _SEASON_RX.search(name)
         base    = _cleantitle(_SEASON_RX.sub('', name))
-        if clean not in base and base not in clean:
+
+        title_match = (
+            (clean and (clean in base or base in clean)) or
+            (short_clean and len(short_clean) >= 4 and (short_clean in base or base in short_clean))
+        )
+        if not title_match:
             continue
+
         if season:
             if sm and int(sm.group(1)) == int(season):
                 return abs_url
             if not sm and int(season) <= 1 and not fallback:
                 fallback = abs_url
             continue
-        if year_str and year_str not in name:
-            continue
-        return abs_url
+
+        if year_str and year_str in name:
+            return abs_url
+        if not fallback:
+            fallback = abs_url
+
     return fallback
 
 
@@ -309,17 +322,51 @@ def load(url='', params=None):
         return _browse_entries(url)
     b = _base()
     return [
-        {'title': 'Neu',             'url': b + '/',             'next_func': 'load', 'is_playable': False},
-        {'title': 'Kino',            'url': b + '/kinofilme/',   'next_func': 'load', 'is_playable': False},
-        {'title': 'Filme',           'url': b + '/films/',       'next_func': 'load', 'is_playable': False},
-        {'title': 'Serien',          'url': b + '/serials/',     'next_func': 'load', 'is_playable': False},
-        {'title': 'Anime',           'url': b + '/multfilm/',    'next_func': 'load', 'is_playable': False},
-        {'title': 'Dokumentationen', 'url': b + '/documentary/', 'next_func': 'load', 'is_playable': False},
-        {'title': 'Genre',           'url': _NAV_GENRE,          'next_func': 'load', 'is_playable': False},
-        {'title': 'Sammlung',        'url': _NAV_COLLECTION,     'next_func': 'load', 'is_playable': False},
+        {'title': '[ Suche nach ]',  'url': 'search',              'next_func': 'do_search', 'is_playable': False},
+        {'title': 'Neu',             'url': b + '/',             'next_func': 'load',      'is_playable': False},
+        {'title': 'Kino',            'url': b + '/kinofilme/',   'next_func': 'load',      'is_playable': False},
+        {'title': 'Filme',           'url': b + '/films/',       'next_func': 'load',      'is_playable': False},
+        {'title': 'Serien',          'url': b + '/serials/',     'next_func': 'load',      'is_playable': False},
+        {'title': 'Anime',           'url': b + '/multfilm/',    'next_func': 'load',      'is_playable': False},
+        {'title': 'Dokumentationen', 'url': b + '/documentary/', 'next_func': 'load',      'is_playable': False},
+        {'title': 'Genre',           'url': _NAV_GENRE,          'next_func': 'load',      'is_playable': False},
+        {'title': 'Sammlung',        'url': _NAV_COLLECTION,     'next_func': 'load',      'is_playable': False},
     ]
 
 
-def search(query='', params=None):
-    url = _base() + '/index.php?do=search&subaction=search&story=%s' % quote_plus(query)
-    return _browse_entries(url)
+def search(query='', params=None, url=''):
+    if isinstance(params, str):
+        try:
+            p_dict = json.loads(params)
+        except Exception:
+            p_dict = {}
+    elif isinstance(params, dict):
+        p_dict = params
+    else:
+        p_dict = {}
+
+    if not query:
+        query = p_dict.get('query') or p_dict.get('keyword') or p_dict.get('search') or ''
+    if not query and isinstance(url, str) and url.lower() not in ('', 'search', 'suche'):
+        query = url
+
+    query = str(query or '').strip()
+    if not query:
+        return []
+
+    search_url = '%s/index.php?do=search&subaction=search&story=%s' % (_base(), quote_plus(query))
+    html = _get(search_url, referer=_base() + '/')
+    items = _parse_entries(html)
+    log.log('[megakino] search "%s": %d Treffer' % (query, len(items)))
+    return items
+
+
+def do_search(url='', params=None):
+    try:
+        import xbmcgui
+        keyboard = xbmcgui.Dialog().input('Suche nach', type=xbmcgui.INPUT_ALPHANUM)
+        if keyboard:
+            return search(keyboard, params=params)
+    except Exception:
+        log.error()
+    return []
