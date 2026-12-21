@@ -10,7 +10,7 @@ SITE_NAME     = 'Kellerkino'
 SITE_DOMAIN   = 'kellerkino.com'
 TYPE          = 'both'
 GLOBAL_SEARCH = True
-ACTIVE        = True
+ACTIVE        = False
 
 _URL_MAIN       = 'https://' + SITE_DOMAIN
 _URL_ARCHIVE    = _URL_MAIN + '/archiv/'
