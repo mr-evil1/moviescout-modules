@@ -7,10 +7,10 @@ from resources.lib import multiquest, log
 
 SITE_ID       = 'kellerkino'
 SITE_NAME     = 'Kellerkino'
-SITE_DOMAIN   = 'kellerkino.com'
+SITE_DOMAIN   = 'kellerkino.to'
 TYPE          = 'both'
 GLOBAL_SEARCH = True
-ACTIVE        = False
+ACTIVE        = True
 
 _URL_MAIN       = 'https://' + SITE_DOMAIN
 _URL_ARCHIVE    = _URL_MAIN + '/archiv/'
