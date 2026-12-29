@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
+import os
 import re
 from html import unescape
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote, urlparse
 
 from resources.lib import multiquest, log
 
@@ -13,11 +14,12 @@ GLOBAL_SEARCH = True
 ACTIVE        = True
 
 _URL_MAIN       = 'https://' + SITE_DOMAIN
-_URL_ARCHIVE    = _URL_MAIN + '/archiv/'
+_URL_ARCHIVE    = _URL_MAIN + '/filme/'
 _URL_IMDB       = _URL_MAIN + '/imdb-rating/'
-_URL_CATEGORIES = _URL_MAIN + '/kategorien/'
-_URL_LETTERS    = _URL_MAIN + '/filme-a-z/'
-_URL_SEARCH     = _URL_MAIN + '/?s=%s'
+_URL_CATEGORIES = _URL_MAIN + '/kategorien.html'
+_URL_LETTERS    = _URL_MAIN + '/catalog/all'
+_URL_SEARCH     = _URL_MAIN + '/?do=search'
+_URL_AJAX       = _URL_MAIN + '/engine/ajax/controller.php'
 
 _RE_CARD          = re.compile(r'<article class="movie-card[^"]*">(.*?)</article>', re.S)
 _RE_CARD_LINK     = re.compile(r'<h2><a href="([^"]+)">(.*?)</a></h2>', re.S)
@@ -25,10 +27,10 @@ _RE_CARD_IMG      = re.compile(r'<img[^>]+(?:src|data-dmt-theme-src)="([^"]+)"')
 _RE_CARD_YEAR     = re.compile(r'<span>\s*(\d{4})\s*</span>')
 _RE_CARD_DURATION = re.compile(r'<span>\s*(\d+)\s*Min\s*</span>')
 _RE_CARD_RATING   = re.compile(r'<span>\s*IMDb\s*(\d+(?:\.\d+)?)\s*</span>')
-_RE_PAGINATION    = re.compile(r'class="pagination[^"]*"[^>]*>(.*?)</(?:div|nav)>', re.S)
-_RE_PAGE_CURRENT  = re.compile(r'class="page-numbers current">\s*(\d+)\s*<')
-_RE_PAGE_NUMBER   = re.compile(r'class="page-numbers"[^>]*>\s*(\d+)\s*<')
-_RE_PAGE_NEXT     = re.compile(r'class="next page-numbers"\s+href="([^"]+)"')
+_RE_PAGINATION    = re.compile(r'class="pagination[^"]*"[^>]*>(.*?)</div>\s*</div>', re.S)
+_RE_PAGE_CURRENT  = re.compile(r'<span>\s*(\d+)\s*</span>')
+_RE_PAGE_NUMBER   = re.compile(r'<a[^>]+href="[^"]+"\s*>\s*(\d+)\s*</a>')
+_RE_PAGE_NEXT     = re.compile(r'class="nextprev">\s*<a href="([^"]+)">\s*Weiter\s*</a>')
 _RE_CAT_CARD      = re.compile(r'<div class="category-card">(.*?)<span class="category-card-count">', re.S)
 _RE_CAT_LINK      = re.compile(r'<a class="category-card-name" href="([^"]+)"><strong>([^<]+)</strong></a>')
 _RE_CAT_IMG       = re.compile(r'<img src="([^"]+)"')
@@ -41,10 +43,15 @@ _RE_HOME_NEW_CARD = re.compile(r'<a class="dmt-home-cinema-more-card" href="([^"
 _RE_HOME_SEC_LBL  = re.compile(r'<h2>\s*([^<]+?)\s*</h2>')
 _RE_HOME_THEME_TB = re.compile(r'<button[^>]*data-dmt-home-theme-tab="([^"]+)"[^>]*data-dmt-home-theme-label="([^"]+)"', re.S)
 _RE_HOME_THEME_PN = re.compile(r'id="dmt-home-theme-panel-([^"]+)"')
-_RE_HOSTER_LABEL   = re.compile(r'data-nfo-player-label="([^"]*)"')
-_RE_HOSTER_FRAME   = re.compile(r'<iframe[^>]+src="(https?://[^"]+)"')
-_RE_RELEASE_TITLE  = re.compile(r'data-nfo-release-title="([^"]*)"')
 _RE_DETAIL_PLOT   = re.compile(r'<div[^>]+class="[^"]*(?:entry-content|sinopsis|plot|description)[^"]*"[^>]*>(.*?)</div>', re.S)
+_RE_POST_ID       = re.compile(r'id="post_id"\s+value="(\d+)"')
+
+_HOSTER_EMBED_PREFIXES = {
+    'voe':  'https://voe.sx/e/',
+    'dood': 'https://myvidplay.com/e/',
+    'veev': 'https://veev.to/e/',
+}
+_RE_PRIMARY_ID_OK = re.compile(r'^[a-z0-9_-]{3,120}$', re.I)
 
 _UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
        'AppleWebKit/537.36 (KHTML, like Gecko) '
@@ -65,8 +72,28 @@ def _get(url):
         return ''
 
 
+def _search_html(sQuery):
+    try:
+        r = multiquest.post(_URL_SEARCH, data={'do': 'search', 'subaction': 'search', 'story': sQuery},
+                             headers=_HEADERS, timeout=15)
+        return r.text
+    except Exception:
+        log.error()
+        return ''
+
+
 def _strip_tags(s):
     return re.sub(r'<[^>]+>', '', s)
+
+
+def _abs_url(sUrl):
+    if not sUrl:
+        return sUrl
+    if sUrl.startswith('//'):
+        return 'https:' + sUrl
+    if sUrl.startswith('/'):
+        return _URL_MAIN + sUrl
+    return sUrl
 
 
 def _card_meta(sChunk):
@@ -92,7 +119,7 @@ def _parse_cards(sHtml):
         cards.append({
             'title':     sName,
             'url':       m.group(1),
-            'poster':    mImg.group(1) if mImg else '',
+            'poster':    _abs_url(mImg.group(1)) if mImg else '',
             'year':      sYear,
             'plot':      '',
             'rating':    sRating,
@@ -269,7 +296,7 @@ def search(query='', url='', params=None):
             pass
     if not query:
         return []
-    sHtml = _get(_URL_SEARCH % quote_plus(query))
+    sHtml = _search_html(query)
     return _parse_cards(sHtml)
 
 
@@ -285,24 +312,134 @@ def _lang_from_release(sRelease):
     return 'unbekannt'
 
 
+def _quality_from_release(sRelease):
+    rt = (sRelease or '').upper()
+    if '2160' in rt or '4K' in rt:
+        return '4K'
+    if '1080' in rt:
+        return '1080p'
+    if '720' in rt:
+        return '720p'
+    if '480' in rt:
+        return 'SD'
+    return 'HD'
+
+
+def _user_cookie():
+    sCookie = os.environ.get('KELLERKINO_COOKIE', '').strip()
+    if sCookie:
+        return sCookie
+    sPath = ''
+    try:
+        import xbmcvfs
+        sPath = xbmcvfs.translatePath('special://profile/addon_data/plugin.video.moviescout/kellerkino_cookie.txt')
+        if xbmcvfs.exists(sPath):
+            f = xbmcvfs.File(sPath)
+            try:
+                sCookie = f.read()
+            finally:
+                f.close()
+            if sCookie:
+                return sCookie.strip()
+    except Exception:
+        pass
+    for sFile in (sPath, os.path.expanduser('~/.kodi/userdata/addon_data/plugin.video.moviescout/kellerkino_cookie.txt')):
+        if not sFile:
+            continue
+        try:
+            if os.path.exists(sFile):
+                with open(sFile, encoding='utf-8') as f:
+                    sCookie = f.read()
+                if sCookie:
+                    return sCookie.strip()
+        except Exception:
+            pass
+    return ''
+
+
+def _apply_cookies():
+    sCookie = _user_cookie()
+    if not sCookie:
+        return False
+    sCookie = sCookie.replace('\r', ';').replace('\n', ';')
+    sCookie = re.sub(r'(?i)^\s*cookie\s*:\s*', '', sCookie)
+    for sPart in sCookie.split(';'):
+        sPart = sPart.strip()
+        if not sPart or '=' not in sPart:
+            continue
+        sName, sVal = sPart.split('=', 1)
+        sName = sName.strip()
+        sVal = sVal.strip()
+        if sName.lower() == 'cookie' or not sName or not sVal:
+            continue
+        for sHost in ('https://' + SITE_DOMAIN, 'https://www.' + SITE_DOMAIN):
+            try:
+                multiquest.set_cookie(sHost, sName, sVal, domain='.' + SITE_DOMAIN, path='/')
+            except Exception:
+                log.error()
+    return True
+
+
+def _video_manager_json(sPostId, sDetailUrl):
+    _apply_cookies()
+    hHeaders = dict(_HEADERS)
+    hHeaders.update({
+        'Accept':           'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+        'Referer':          sDetailUrl,
+    })
+    sUrl = '%s?mod=video_manager&action=player&post_id=%s' % (_URL_AJAX, sPostId)
+    try:
+        r = multiquest.get(sUrl, headers=hHeaders, timeout=15, use_cf=True, cookies=True)
+        data = r.json()
+    except Exception:
+        log.error()
+        return None
+    if not isinstance(data, dict) or not data.get('ok'):
+        return None
+    return data
+
+
 def _extract_hosters_from_url(sDetailUrl):
     sHtml = _get(sDetailUrl)
     if not sHtml:
         return []
-    hosters = []
-    for sPanel in sHtml.split('data-nfo-player-panel="')[1:]:
-        mFrame = _RE_HOSTER_FRAME.search(sPanel)
-        if not mFrame:
+    mPostId = _RE_POST_ID.search(sHtml)
+    if not mPostId:
+        log.log('[Kellerkino] Keine post_id auf %s gefunden' % sDetailUrl)
+        return []
+    data = _video_manager_json(mPostId.group(1), sDetailUrl)
+    if not data:
+        log.log('[Kellerkino] video_manager lieferte keine Daten für post_id=%s' % mPostId.group(1))
+        return []
+    aPlatforms = data.get('platforms') or {}
+    aSources = data.get('sources') or []
+    result = []
+    seen = set()
+    for oSrc in aSources:
+        if not isinstance(oSrc, dict):
             continue
-        sHosterUrl = mFrame.group(1)
-        if 'youtube' in sHosterUrl:
+        try:
+            if int(oSrc.get('season') or 0) > 0:
+                continue
+        except (TypeError, ValueError):
+            pass
+        sPlatform = (oSrc.get('platform') or '').strip().lower()
+        sPrimaryId = (oSrc.get('primary_id') or '').strip()
+        sPrefix = _HOSTER_EMBED_PREFIXES.get(sPlatform)
+        if not sPrefix or not _RE_PRIMARY_ID_OK.match(sPrimaryId):
             continue
-        mLabel = _RE_HOSTER_LABEL.search(sPanel)
-        sLabel = unescape(mLabel.group(1)).strip() if mLabel else 'Hoster'
-        mRelease = _RE_RELEASE_TITLE.search(sPanel)
-        sLang = _lang_from_release(mRelease.group(1)) if mRelease else 'unbekannt'
-        hosters.append([sLabel, sHosterUrl, False, '720', sLang])
-    return hosters
+        sHosterUrl = sPrefix + quote(sPrimaryId, safe='')
+        if sHosterUrl in seen:
+            continue
+        seen.add(sHosterUrl)
+        sLabel = aPlatforms.get(sPlatform) or sPlatform.upper()
+        sLang = {'german': 'de', 'deutsch': 'de', 'english': 'en'}.get(
+            (oSrc.get('language') or '').strip().lower(), 'unbekannt')
+        result.append([sLabel, sHosterUrl, False, 'HD', sLang])
+    if not result:
+        log.log('[Kellerkino] 0 Hoster aus video_manager extrahiert (post_id=%s)' % mPostId.group(1))
+    return result
 
 
 def _og(sHtml, prop):
@@ -354,7 +491,7 @@ def get_hosters(title='', year='', season=0, episode=0,
         return []
 
     log.log('[Kellerkino] get_hosters scout-mode title="%s" year=%s' % (title, year))
-    sHtml = _get(_URL_SEARCH % quote_plus(title))
+    sHtml = _search_html(title)
     if not sHtml:
         return []
     cards = _parse_cards(sHtml)
